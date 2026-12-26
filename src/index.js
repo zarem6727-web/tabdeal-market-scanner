@@ -1,8 +1,11 @@
 const TABDEAL_API = "https://api1.tabdeal.org/r/api/v1";
-const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
+const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "access-control-allow-origin": "*", "access-control-allow-methods": "GET, OPTIONS" };
 const HISTORY_KEY = "scanner:price-history:v3";
 const MARKETS_KEY = "scanner:tabdeal-usdt-markets:v1";
 const TOP_N = 50;
+const SIGNALS_KEY = "paper:signals:v1";
+const EXPERIMENT_START_KEY = "paper:experiment-start:v1";
+const EXPERIMENT = { target1: 10, target2: 15, stop: -5, horizonsHours: [24,48], days: 7 };
 // 48 depth requests + at most 2 metadata refresh requests = 50 subrequests per scheduled run.
 const DEPTHS_PER_SCAN = 48;
 const STABLE = new Set(["USDT","USDC","BUSD","FDUSD","TUSD","DAI","USDE","USDP","PYUSD","USDD","EURC","XAUT","PAXG"]);
@@ -56,6 +59,59 @@ function scoreOne(cur,history,now){
   const bullish=complete&&changes.m5>0&&changes.m15>0&&cur.imbalance>0&&cur.spreadPct<=0.8&&score>0;
   return{...cur,changes,accelerationPctPer5m:acceleration===null?null:Number(acceleration.toFixed(4)),score,signal:bullish?"BULLISH_CANDIDATE":"WATCH",historyReady:complete};
 }
+
+async function updatePaperSignals(env, ranked, books, now) {
+  let experimentStart = Number(await env.SCANNER_KV.get(EXPERIMENT_START_KEY) || 0);
+  if (!experimentStart) { experimentStart = now; await env.SCANNER_KV.put(EXPERIMENT_START_KEY, String(now), { expirationTtl: 30 * 86400 }); }
+  const experimentEnd = experimentStart + EXPERIMENT.days * 86400_000;
+  const saved = await env.SCANNER_KV.get(SIGNALS_KEY, "json").catch(() => null);
+  const signals = Array.isArray(saved) ? saved : [];
+  const bySymbol = new Map(books.filter(x => x.ok).map(x => [x.symbol, x]));
+  // Capture every qualifying candidate once; retain all signals, including those that later fail.
+  for (const x of (now <= experimentEnd ? ranked.filter(x => x.signal === "BULLISH_CANDIDATE") : [])) {
+    const recent = signals.find(z => z.symbol === x.symbol && !z.closedAt && now - z.issuedAt < 6 * 3600_000);
+    if (!recent) signals.push({ id: `${x.symbol}:${now}`, symbol: x.symbol, asset: assetOf(x.symbol), issuedAt: now,
+      entryAsk: x.bestAsk, entryMid: x.price, entryBid: x.bestBid, spreadPct: x.spreadPct,
+      target10At: null, target15At: null, stop5At: null, observations: 0, mfePct: 0, maePct: 0,
+      status: "ACTIVE", outcomes: {} });
+  }
+  for (const z of signals) {
+    if (z.status !== "ACTIVE") continue;
+    const q = bySymbol.get(z.symbol); if (!q) continue;
+    const elapsed = now - z.issuedAt;
+    // Conservative paper execution: buy at ask, mark/sell at bid.
+    const ret = (q.bestBid / z.entryAsk - 1) * 100;
+    z.observations++; z.lastObservedAt = now; z.lastBid = q.bestBid; z.lastAsk = q.bestAsk;
+    z.lastNetApproxPct = Number(ret.toFixed(4));
+    z.mfePct = Math.max(z.mfePct, ret); z.maePct = Math.min(z.maePct, ret);
+    if (ret >= 10 && !z.target10At) z.target10At = now;
+    if (ret >= 15 && !z.target15At) z.target15At = now;
+    if (ret <= -5 && !z.stop5At) z.stop5At = now;
+    for (const h of EXPERIMENT.horizonsHours) {
+      const key = `${h}h`;
+      if (elapsed >= h * 3600_000 && !z.outcomes[key]) z.outcomes[key] = { elapsedMs: elapsed, bid: q.bestBid, grossPct: Number(ret.toFixed(4)),
+        target10Reached: !!z.target10At, target15Reached: !!z.target15At, stop5Reached: !!z.stop5At,
+        mfePct: Number(z.mfePct.toFixed(4)), maePct: Number(z.maePct.toFixed(4)), completedAt: now };
+    }
+    if (z.outcomes["48h"]) z.status = "COMPLETE";
+  }
+  const cutoff = now - 10 * 86400_000;
+  const kept = signals.filter(z => z.issuedAt >= cutoff).slice(-500);
+  await env.SCANNER_KV.put(SIGNALS_KEY, JSON.stringify(kept), { expirationTtl: 14 * 86400 });
+  return { signals: kept, experimentStart, experimentEnd, acceptingNewSignals: now <= experimentEnd };
+}
+function summarizePerformance(signals) {
+  const result = { total: signals.length, active: signals.filter(x=>x.status==="ACTIVE").length, completed: signals.filter(x=>x.status==="COMPLETE").length, horizons: {} };
+  for (const h of EXPERIMENT.horizonsHours) {
+    const rows = signals.filter(x=>x.outcomes?.[`${h}h`]).map(x=>x.outcomes[`${h}h`]);
+    const avg = rows.length ? rows.reduce((a,x)=>a+x.grossPct,0)/rows.length : null;
+    result.horizons[`${h}h`] = { count: rows.length, positive: rows.filter(x=>x.grossPct>0).length,
+      target10: rows.filter(x=>x.target10Reached).length, target15: rows.filter(x=>x.target15Reached).length,
+      stop5: rows.filter(x=>x.stop5Reached).length, averageGrossPct: avg===null?null:Number(avg.toFixed(4)) };
+  }
+  return result;
+}
+
 async function scan(env){
   if(!env.SCANNER_KV)throw new Error("SCANNER_KV binding is missing");
   const started=Date.now(),all=await markets(env),universe=selectTop50FromTabdeal(all);
@@ -73,10 +129,12 @@ async function scan(env){
     const prior=kept.filter(h=>h.t<now&&h.prices?.[x.symbol]).map(h=>({t:h.t,p:h.prices[x.symbol].p}));return scoreOne(x,prior,now);
   }).sort((a,b)=>b.score-a.score);
   const top5=ranked.filter(x=>x.signal==="BULLISH_CANDIDATE").slice(0,5);
-  const result={ok:true,version:"stage6.3-tabdeal-only-top50-5min",startedAt:new Date(started).toISOString(),completedAt:new Date().toISOString(),durationMs:Date.now()-started,
+  const paperState=await updatePaperSignals(env,ranked,books,now);
+  const paperSignals=paperState.signals;
+  const result={ok:true,version:"stage6.4-paper-evaluation-7d",startedAt:new Date(started).toISOString(),completedAt:new Date().toISOString(),durationMs:Date.now()-started,
     universe:{tabdealUsdtMarkets:all.length,selectedTop50:universe.length,depthCheckedThisRun:batch.length,depthSuccess:ok.length,depthFailed:books.length-ok.length,rotationCursor:cursor,selectionBasis:"Selected directly from Tabdeal exchangeInfo: major-asset priority list, then alphabetical order; no external exchange dependency and no volume used in signal scoring."},
     sampling:{interval:"5 minutes",coverage:"up to 48 markets per run; remaining markets rotate into the next run",priceSource:"Tabdeal order-book midpoint (best bid/ask average)",historyPoints:kept.length,historyWindowMinutes:65},
-    scoreMethod:"5m/15m/1h momentum + 5m acceleration + Tabdeal order-book imbalance - spread penalty; no volume indicator.",top5,ranked:ranked.slice(0,30),failures:books.filter(x=>!x.ok),
+    scoreMethod:"5m/15m/1h momentum + 5m acceleration + Tabdeal order-book imbalance - spread penalty; no volume indicator.",experiment:{...EXPERIMENT,startedAt:new Date(paperState.experimentStart).toISOString(),endsAt:new Date(paperState.experimentEnd).toISOString(),acceptingNewSignals:paperState.acceptingNewSignals},paperPerformance:summarizePerformance(paperSignals),top5,ranked:ranked.slice(0,30),failures:books.filter(x=>!x.ok),
     notes:["A genuine 1-minute return is unavailable with 5-minute sampling; changes.m1 is null.","The 50-market universe is selected from Tabdeal exchangeInfo using a fixed major-asset priority list and alphabetical fallback; it is not a live liquidity ranking.","5m/15m/1h changes use saved Tabdeal midpoint snapshots.","A candidate is withheld until all three lookback windows have valid history.","Order-book imbalance measures resting orders, not executed buyer flow.","Research-only signals; no orders are placed."]};
   await env.SCANNER_KV.put("scan:latest",JSON.stringify(result),{expirationTtl:7*86400});
   await env.SCANNER_KV.put(`scan:${now}`,JSON.stringify(result),{expirationTtl:7*86400});
@@ -84,14 +142,16 @@ async function scan(env){
 }
 export default{
   async fetch(request,env){const u=new URL(request.url),path=u.pathname.replace(/\/+$/ ,"")||"/";try{
+    if(request.method==="OPTIONS")return new Response(null,{status:204,headers:JSON_HEADERS});
     if(request.method!=="GET")return out({ok:false,error:"GET only"},405);
-    if(path==="/ping")return out({ok:true,time:new Date().toISOString(),version:"stage6.3-tabdeal-only-top50-5min"});
+    if(path==="/ping")return out({ok:true,time:new Date().toISOString(),version:"stage6.4-paper-evaluation-7d"});
     if(path==="/markets"){const m=await markets(env);return out({ok:true,count:m.length,markets:m});}
     if(path==="/depth-analysis"){const s=cleanSymbol(u.searchParams.get("symbol")||"BTCUSDT");return out(await oneDepth(s));}
     if(path==="/scan"||path==="/scan-now")return out(await scan(env));
     if(path==="/latest-scan"){if(!env.SCANNER_KV)return out({ok:false,error:"SCANNER_KV missing"},503);const x=await env.SCANNER_KV.get("scan:latest","json");return out(x||{ok:false,error:"No scan saved yet"},x?200:404);}
+    if(path==="/signals"||path==="/performance"){const a=env.SCANNER_KV?await env.SCANNER_KV.get(SIGNALS_KEY,"json"):[];const rows=Array.isArray(a)?a:[];const started=Number(await env.SCANNER_KV.get(EXPERIMENT_START_KEY)||0);return out({ok:true,experiment:{...EXPERIMENT,startedAt:started?new Date(started).toISOString():null,endsAt:started?new Date(started+EXPERIMENT.days*86400000).toISOString():null},signals:path==="/signals"?rows.slice().reverse():undefined,performance:summarizePerformance(rows),serverTime:new Date().toISOString()});}
     if(path==="/history-status"){const h=env.SCANNER_KV?await env.SCANNER_KV.get(HISTORY_KEY,"json"):null;return out({ok:true,points:h?.length||0,oldest:h?.[0]?.t?new Date(h[0].t).toISOString():null,newest:h?.at(-1)?.t?new Date(h.at(-1).t).toISOString():null});}
-    return out({name:"Tabdeal Market Scanner",version:"stage6.3-tabdeal-only-top50-5min",tradingEnabled:false,storageConfigured:Boolean(env.SCANNER_KV),endpoints:["/ping","/markets","/scan","/latest-scan","/history-status","/depth-analysis?symbol=BTCUSDT"],schedule:"Every 5 minutes; lookbacks: 5m, 15m, 1h."});
+    return out({name:"Tabdeal Market Scanner",version:"stage6.4-paper-evaluation-7d",tradingEnabled:false,storageConfigured:Boolean(env.SCANNER_KV),endpoints:["/ping","/markets","/scan","/latest-scan","/history-status","/signals","/performance","/depth-analysis?symbol=BTCUSDT"],schedule:"Every 5 minutes; lookbacks: 5m, 15m, 1h."});
   }catch(e){return out({ok:false,error:e?.name==="AbortError"?"Upstream timeout":e.message,time:new Date().toISOString()},502);}},
   async scheduled(event,env,ctx){if(!env.SCANNER_KV)return;ctx.waitUntil(scan(env));}
 };
