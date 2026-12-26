@@ -1,9 +1,7 @@
 const TABDEAL_API = "https://api1.tabdeal.org/r/api/v1";
-const OKX_API = "https://www.okx.com/api/v5/market";
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const HISTORY_KEY = "scanner:price-history:v3";
 const MARKETS_KEY = "scanner:tabdeal-usdt-markets:v1";
-const UNIVERSE_KEY = "scanner:top50-universe:v1";
 const TOP_N = 50;
 // 48 depth requests + at most 2 metadata refresh requests = 50 subrequests per scheduled run.
 const DEPTHS_PER_SCAN = 48;
@@ -26,13 +24,15 @@ async function markets(env,force=false){
   if(list.length)await env.SCANNER_KV.put(MARKETS_KEY,JSON.stringify(list),{expirationTtl:3600});
   return list;
 }
-async function externalTop50(env,symbols,force=false){
-  if(!force){const cached=await env.SCANNER_KV.get(UNIVERSE_KEY,"json").catch(()=>null);if(Array.isArray(cached)&&cached.length)return cached;}
-  const r=await getJson(`${OKX_API}/tickers?instType=SPOT`,12000);if(!r.ok||r.data?.code!=="0"||!Array.isArray(r.data?.data))throw new Error(`OKX ticker ranking unavailable HTTP ${r.status}`);
-  const allowed=new Map(symbols.map(s=>[s.replace(/[_-]?USDT$/i,"").toUpperCase(),s]));const seen=new Set();
-  const list=r.data.data.map(x=>{const m=String(x.instId||"").match(/^([A-Z0-9]+)-USDT$/);if(!m)return null;const asset=m[1],symbol=allowed.get(asset),qv=Number(x.volCcy24h);if(!symbol||seen.has(asset)||!Number.isFinite(qv)||qv<=0)return null;seen.add(asset);return{symbol,asset,externalQuoteTurnover24h:qv};}).filter(Boolean).sort((a,b)=>b.externalQuoteTurnover24h-a.externalQuoteTurnover24h).slice(0,TOP_N);
-  if(list.length)await env.SCANNER_KV.put(UNIVERSE_KEY,JSON.stringify(list),{expirationTtl:900});
-  return list;
+function assetOf(symbol){return String(symbol).toUpperCase().replace(/[_-]?USDT$/i,"");}
+const PRIORITY_ASSETS=["BTC","ETH","BNB","SOL","XRP","ADA","DOGE","TRX","TON","AVAX","LINK","DOT","LTC","BCH","ETC","ATOM","NEAR","APT","ARB","OP","SUI","FIL","ICP","UNI","AAVE","MKR","CRV","INJ","SEI","TIA"];
+function selectTop50FromTabdeal(symbols){
+  const eligible=symbols.filter(s=>!STABLE.has(assetOf(s)));
+  const priority=new Map(PRIORITY_ASSETS.map((a,i)=>[a,i]));
+  return eligible.sort((a,b)=>{
+    const aa=assetOf(a),bb=assetOf(b),pa=priority.has(aa)?priority.get(aa):999,pb=priority.has(bb)?priority.get(bb):999;
+    return pa-pb||aa.localeCompare(bb);
+  }).slice(0,TOP_N).map(symbol=>({symbol,asset:assetOf(symbol)}));
 }
 function bookMetrics(symbol,data){
   const bids=(data?.bids||[]).map(x=>[Number(x[0]),Number(x[1])]).filter(x=>x[0]>0&&x[1]>0),asks=(data?.asks||[]).map(x=>[Number(x[0]),Number(x[1])]).filter(x=>x[0]>0&&x[1]>0);
@@ -58,7 +58,7 @@ function scoreOne(cur,history,now){
 }
 async function scan(env){
   if(!env.SCANNER_KV)throw new Error("SCANNER_KV binding is missing");
-  const started=Date.now(),all=await markets(env),universe=await externalTop50(env,all);
+  const started=Date.now(),all=await markets(env),universe=selectTop50FromTabdeal(all);
   if(!universe.length)throw new Error("No matching USDT markets found");
   // Rotate through the 50-market universe: 48 depth calls per run, covering all 50 over two runs.
   const cursorKey="scanner:rotation-cursor:v1",cursor=Number(await env.SCANNER_KV.get(cursorKey)||0)%universe.length;
@@ -73,11 +73,11 @@ async function scan(env){
     const prior=kept.filter(h=>h.t<now&&h.prices?.[x.symbol]).map(h=>({t:h.t,p:h.prices[x.symbol].p}));return scoreOne(x,prior,now);
   }).sort((a,b)=>b.score-a.score);
   const top5=ranked.filter(x=>x.signal==="BULLISH_CANDIDATE").slice(0,5);
-  const result={ok:true,version:"stage6.2-top50-5min",startedAt:new Date(started).toISOString(),completedAt:new Date().toISOString(),durationMs:Date.now()-started,
-    universe:{tabdealUsdtMarkets:all.length,externalMatchedTop50:universe.length,depthCheckedThisRun:batch.length,depthSuccess:ok.length,depthFailed:books.length-ok.length,rotationCursor:cursor,selectionBasis:"OKX external 24h USDT spot turnover selects the 50-market universe only; it is not used in signal scoring."},
-    sampling:{interval:"5 minutes",coverage:"48 markets per run; remaining markets rotate into the next run",priceSource:"Tabdeal order-book midpoint (best bid/ask average)",historyPoints:kept.length,historyWindowMinutes:65},
+  const result={ok:true,version:"stage6.3-tabdeal-only-top50-5min",startedAt:new Date(started).toISOString(),completedAt:new Date().toISOString(),durationMs:Date.now()-started,
+    universe:{tabdealUsdtMarkets:all.length,selectedTop50:universe.length,depthCheckedThisRun:batch.length,depthSuccess:ok.length,depthFailed:books.length-ok.length,rotationCursor:cursor,selectionBasis:"Selected directly from Tabdeal exchangeInfo: major-asset priority list, then alphabetical order; no external exchange dependency and no volume used in signal scoring."},
+    sampling:{interval:"5 minutes",coverage:"up to 48 markets per run; remaining markets rotate into the next run",priceSource:"Tabdeal order-book midpoint (best bid/ask average)",historyPoints:kept.length,historyWindowMinutes:65},
     scoreMethod:"5m/15m/1h momentum + 5m acceleration + Tabdeal order-book imbalance - spread penalty; no volume indicator.",top5,ranked:ranked.slice(0,30),failures:books.filter(x=>!x.ok),
-    notes:["A genuine 1-minute return is unavailable with 5-minute sampling; changes.m1 is null.","5m/15m/1h changes use saved Tabdeal midpoint snapshots.","A candidate is withheld until all three lookback windows have valid history.","Order-book imbalance measures resting orders, not executed buyer flow.","Research-only signals; no orders are placed."]};
+    notes:["A genuine 1-minute return is unavailable with 5-minute sampling; changes.m1 is null.","The 50-market universe is selected from Tabdeal exchangeInfo using a fixed major-asset priority list and alphabetical fallback; it is not a live liquidity ranking.","5m/15m/1h changes use saved Tabdeal midpoint snapshots.","A candidate is withheld until all three lookback windows have valid history.","Order-book imbalance measures resting orders, not executed buyer flow.","Research-only signals; no orders are placed."]};
   await env.SCANNER_KV.put("scan:latest",JSON.stringify(result),{expirationTtl:7*86400});
   await env.SCANNER_KV.put(`scan:${now}`,JSON.stringify(result),{expirationTtl:7*86400});
   return result;
@@ -85,13 +85,13 @@ async function scan(env){
 export default{
   async fetch(request,env){const u=new URL(request.url),path=u.pathname.replace(/\/+$/ ,"")||"/";try{
     if(request.method!=="GET")return out({ok:false,error:"GET only"},405);
-    if(path==="/ping")return out({ok:true,time:new Date().toISOString(),version:"stage6.2-top50-5min"});
+    if(path==="/ping")return out({ok:true,time:new Date().toISOString(),version:"stage6.3-tabdeal-only-top50-5min"});
     if(path==="/markets"){const m=await markets(env);return out({ok:true,count:m.length,markets:m});}
     if(path==="/depth-analysis"){const s=cleanSymbol(u.searchParams.get("symbol")||"BTCUSDT");return out(await oneDepth(s));}
     if(path==="/scan"||path==="/scan-now")return out(await scan(env));
     if(path==="/latest-scan"){if(!env.SCANNER_KV)return out({ok:false,error:"SCANNER_KV missing"},503);const x=await env.SCANNER_KV.get("scan:latest","json");return out(x||{ok:false,error:"No scan saved yet"},x?200:404);}
     if(path==="/history-status"){const h=env.SCANNER_KV?await env.SCANNER_KV.get(HISTORY_KEY,"json"):null;return out({ok:true,points:h?.length||0,oldest:h?.[0]?.t?new Date(h[0].t).toISOString():null,newest:h?.at(-1)?.t?new Date(h.at(-1).t).toISOString():null});}
-    return out({name:"Tabdeal Market Scanner",version:"stage6.2-top50-5min",tradingEnabled:false,storageConfigured:Boolean(env.SCANNER_KV),endpoints:["/ping","/markets","/scan","/latest-scan","/history-status","/depth-analysis?symbol=BTCUSDT"],schedule:"Every 5 minutes; lookbacks: 5m, 15m, 1h."});
+    return out({name:"Tabdeal Market Scanner",version:"stage6.3-tabdeal-only-top50-5min",tradingEnabled:false,storageConfigured:Boolean(env.SCANNER_KV),endpoints:["/ping","/markets","/scan","/latest-scan","/history-status","/depth-analysis?symbol=BTCUSDT"],schedule:"Every 5 minutes; lookbacks: 5m, 15m, 1h."});
   }catch(e){return out({ok:false,error:e?.name==="AbortError"?"Upstream timeout":e.message,time:new Date().toISOString()},502);}},
   async scheduled(event,env,ctx){if(!env.SCANNER_KV)return;ctx.waitUntil(scan(env));}
 };
