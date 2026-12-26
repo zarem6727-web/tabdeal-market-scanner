@@ -1,4 +1,3 @@
-
 const TABDEAL_API = "https://api1.tabdeal.org/r/api/v1";
 const BINANCE_API = "https://api.binance.com/api/v3";
 const BYBIT_API = "https://api.bybit.com/v5/market";
@@ -68,23 +67,65 @@ async function getTabdealMarkets() {
     return (q === "USDT" || s.endsWith("USDT") || s.endsWith("_USDT")) && (!m.status || String(m.status).toUpperCase() === "TRADING");
   }).map(m => String(m.symbol).toUpperCase());
 }
-async function getGlobalTickers() {
-  // OKX public market-data endpoints are documented as unauthenticated.
-  // Use only spot USDT instruments; volCcy24h is quote-currency turnover for SPOT.
+async function getGlobalTickers(env) {
+  const cacheKey = "okx:global-spot-tickers:v1";
+  const attemptKey = "okx:global-spot-tickers:last-attempt";
+  const now = Date.now();
+  let cached = null;
+  if (env.SCANNER_KV) {
+    try { cached = await env.SCANNER_KV.get(cacheKey, "json"); } catch (_) {}
+    // Reuse a recent successful snapshot instead of requesting the full OKX
+    // ticker catalogue on every five-minute scan.
+    if (cached?.rows?.length && Number.isFinite(Date.parse(cached.fetchedAt)) && now - Date.parse(cached.fetchedAt) <= 5 * 60 * 1000) {
+      return { ...cached, cacheStatus: "FRESH_KV_CACHE", cacheAgeSeconds: Math.max(0, Math.round((now-Date.parse(cached.fetchedAt))/1000)) };
+    }
+    // Prevent repeated manual requests / overlapping cron invocations from
+    // hammering OKX. A cached snapshot may still be used below.
+    try {
+      const lastAttempt = Number(await env.SCANNER_KV.get(attemptKey));
+      if (Number.isFinite(lastAttempt) && lastAttempt > 0 && now - lastAttempt < 60 * 1000) {
+        if (cached?.rows?.length && now - Date.parse(cached.fetchedAt || 0) <= 60 * 60 * 1000) {
+          return { ...cached, cacheStatus: "COOLDOWN_FALLBACK", cacheAgeSeconds: Math.max(0, Math.round((now-Date.parse(cached.fetchedAt))/1000)), liveRequestSkipped: true };
+        }
+        throw new Error("OKX ticker request throttled locally; no cached snapshot is available yet");
+      }
+      await env.SCANNER_KV.put(attemptKey, String(now), { expirationTtl: 120 });
+    } catch (e) {
+      if (String(e?.message || "").includes("throttled locally")) throw e;
+      // KV failures should not prevent a live public-data request.
+    }
+  }
+
+  // OKX public SPOT tickers; volCcy24h is quote-currency turnover (USDT),
+  // not Tabdeal volume. Cache the successful response for reuse.
   const r = await getJson(`${OKX_API}/tickers?instType=SPOT`, 20000);
   const data = r.data?.data;
-  if (!r.ok || r.data?.code !== "0" || !Array.isArray(data)) {
-    throw new Error(`OKX global spot tickers unavailable (${r.status}): ${JSON.stringify(r.data).slice(0,700)}`);
+  if (r.ok && r.data?.code === "0" && Array.isArray(data)) {
+    const rows = data.map(x => {
+      const m = String(x.instId || "").match(/^([A-Z0-9]+)-USDT$/);
+      if (!m) return null;
+      const last = Number(x.last), open = Number(x.open24h), quoteVolume = Number(x.volCcy24h);
+      return { symbol: m[1], coinId: null, name: m[1], quoteVolume,
+        lastPrice: last, priceChangePercent: open > 0 ? (last / open - 1) * 100 : NaN,
+        marketCap: null, rank: null, globalPair: x.instId };
+    }).filter(x => x && Number.isFinite(x.quoteVolume) && x.quoteVolume >= 0 && Number.isFinite(x.lastPrice) && x.lastPrice > 0 && Number.isFinite(x.priceChangePercent));
+    const result = { source: "OKX public SPOT USDT tickers; volCcy24h quote turnover in USDT (not Tabdeal volume)", rows, fetchedAt: new Date().toISOString(), cacheStatus: "LIVE" };
+    if (env.SCANNER_KV) {
+      try { await env.SCANNER_KV.put(cacheKey, JSON.stringify(result), { expirationTtl: 2 * 86400 }); } catch (_) {}
+    }
+    return result;
   }
-  const rows = data.map(x => {
-    const m = String(x.instId || "").match(/^([A-Z0-9]+)-USDT$/);
-    if (!m) return null;
-    const last = Number(x.last), open = Number(x.open24h), quoteVolume = Number(x.volCcy24h);
-    return { symbol: m[1], coinId: null, name: m[1], quoteVolume,
-      lastPrice: last, priceChangePercent: open > 0 ? (last / open - 1) * 100 : NaN,
-      marketCap: null, rank: null, globalPair: x.instId };
-  }).filter(x => x && Number.isFinite(x.quoteVolume) && x.quoteVolume >= 0 && Number.isFinite(x.lastPrice) && x.lastPrice > 0 && Number.isFinite(x.priceChangePercent));
-  return { source: "OKX public SPOT USDT tickers; volCcy24h quote turnover in USDT (not Tabdeal volume)", rows };
+
+  const err = `OKX global spot tickers unavailable (${r.status}): ${JSON.stringify(r.data).slice(0,700)}`;
+  // On rate-limit / temporary upstream failure, use only a previously
+  // successful snapshot no older than one hour. The response labels its age.
+  if (cached?.rows?.length) {
+    const ageMs = now - Date.parse(cached.fetchedAt || 0);
+    if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= 60 * 60 * 1000) {
+      return { ...cached, cacheStatus: "STALE_FALLBACK", cacheAgeSeconds: Math.round(ageMs/1000), liveError: err };
+    }
+  }
+  throw new Error(`${err}; no valid OKX ticker cache (maximum age 60 minutes)`);
 }
 
 function mapTicker(row) {
@@ -172,7 +213,7 @@ function technicalScore(t) {
 async function runScan(env, { persistResult = true, depthCount = 10 } = {}) {
   const startedAt = new Date().toISOString();
   const tabdealSymbols = await getTabdealMarkets();
-  const global = await getGlobalTickers();
+  const global = await getGlobalTickers(env);
   const byAsset = new Map();
   for (const row of global.rows) {
     const sym = String(row.symbol || "").toUpperCase(); if (!sym) continue;
@@ -223,16 +264,16 @@ async function runScan(env, { persistResult = true, depthCount = 10 } = {}) {
       note:"OKX volume is external exchange USDT spot turnover, not Tabdeal volume. Order-book depth is not executed trade flow."};
   }).sort((a,b)=>(b.finalScore??-Infinity)-(a.finalScore??-Infinity));
   const bullish=candidates.filter(x=>x.direction==="BULLISH_CANDIDATE").slice(0,5);
-  const result={ok:true,version:"stage5.4",startedAt,completedAt:new Date().toISOString(),
+  const result={ok:true,version:"stage5.4.1",startedAt,completedAt:new Date().toISOString(),
     universe:{tabdealUsdtMarkets:tabdealSymbols.length,globalTickerRows:global.rows.length,matchedMarkets:matched.length,unmatchedMarkets:tabdealSymbols.length-matched.length,
       ambiguousGlobalSymbols:[...byAsset.entries()].filter(([,v])=>v.ambiguous).map(([k])=>k),
       rankedBy:"OKX external SPOT USDT 24h quote turnover; matched by unique base-asset symbol with active Tabdeal USDT spot markets",
-      globalVolumeSource:global.source,candleSource:"OKX public SPOT 15m and 5m candles for top 10 non-stablecoin candidates"},
+      globalVolumeSource:global.source,globalTickerDataStatus:global.cacheStatus||"UNKNOWN",globalTickerCacheAgeSeconds:global.cacheAgeSeconds??0,globalTickerLiveError:global.liveError||null,candleSource:"OKX public SPOT 15m and 5m candles for top 10 non-stablecoin candidates"},
     top100:top100.map((x,i)=>({rank:i+1,...x})),
     candidateFilters:{stablecoinsExcluded:[...stable],eligibleCount:eligible.length,requested:Math.min(10,eligible.length)},
     technicalCoverage:{requested:shortlist10.length,successful:shortlist10.filter(x=>x.technicalOk).length,failed:shortlist10.filter(x=>!x.technicalOk).length,staleFallback:shortlist10.filter(x=>x.technicalOk&&(x.candle15mFreshness!=="LIVE"||x.candle5mFreshness!=="LIVE")).length,method:"Sequential requests with 650ms pause; KV fallback only when cached candles are <=30 minutes old. Stale data never generates a signal."},
     shortlist10:candidates,topBullishCandidates:bullish,
-    limitations:["Global 24h volume is OKX external spot USDT turnover, not Tabdeal-specific volume.","OKX public candle availability and rate limits may affect coverage.","Cached candle fallback is limited to 30 minutes and is WATCH-only.","Tabdeal public trades endpoint previously returned HTTP 403; no trade-flow signal is claimed.","Depth represents resting orders and can change; it is not executed volume.","Signals are research candidates only; no orders are placed."]};
+    limitations:["Global 24h volume is OKX external spot USDT turnover, not Tabdeal-specific volume.","OKX public ticker and candle availability / rate limits may affect coverage; ticker snapshots are cached in KV for up to 60 minutes during temporary failures.","Cached candle fallback is limited to 30 minutes and is WATCH-only.","Tabdeal public trades endpoint previously returned HTTP 403; no trade-flow signal is claimed.","Depth represents resting orders and can change; it is not executed volume.","Signals are research candidates only; no orders are placed."]};
   if(persistResult&&env.SCANNER_KV){await persist(env,`scan:${Date.now()}`,result,7*86400);await persist(env,"scan:latest",result,7*86400);for(const d of depthResults)if(d.ok)await persist(env,`snap:${d.symbol}:${Date.now()}`,d,7*86400);}
   return result;
 }
@@ -293,7 +334,7 @@ export default {
         if (!env.SCANNER_KV) return out({ ok:false, error:"KV binding missing" },503);
         const r = await env.SCANNER_KV.get("scan:latest", "json"); return out(r || { ok:false, error:"No scan saved yet. Open /scan first." }, r ? 200 : 404);
       }
-      return out({ name:"Tabdeal Market Scanner", stage:"stage5.4 rate-limited dual-timeframe + KV candle cache + Tabdeal-depth scanner", tradingEnabled:false,
+      return out({ name:"Tabdeal Market Scanner", stage:"stage5.4.1 OKX ticker KV cache + dual-timeframe + Tabdeal-depth scanner", tradingEnabled:false,
         storageConfigured:Boolean(env.SCANNER_KV), endpoints:["/markets","/scan","/latest-scan","/depth-analysis?symbol=BTCUSDT","/collect?symbols=BTCUSDT,ETHUSDT","/history?symbol=BTCUSDT&limit=30","/trade-test?symbol=BTCUSDT&limit=1000"],
         schedule:"Every 5 minutes: rank matched Tabdeal USDT spot markets by OKX external 24h USDT turnover, analyze 15m and 5m candles for top 10 non-stablecoins, verify with Tabdeal depth." });
     } catch(e) { return out({ ok:false, error:e?.name === "AbortError" ? "Upstream timeout" : e.message, time:new Date().toISOString() }, 502); }
