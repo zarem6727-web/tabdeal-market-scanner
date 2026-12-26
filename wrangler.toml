@@ -2,12 +2,11 @@ name = "tabdeal-market-scanner"
 main = "src/index.js"
 compatibility_date = "2026-12-26"
 
-[triggers]
-crons = ["*/5 * * * *"]
+workers_dev = true
 
 [[kv_namespaces]]
 binding = "SCANNER_KV"
 id = "eb7b394eea374b0b9e8633d966ed91d0"
 
-[vars]
-SCAN_SYMBOLS = "BTCUSDT,ETHUSDT"
+[triggers]
+crons = ["*/5 * * * *"]
