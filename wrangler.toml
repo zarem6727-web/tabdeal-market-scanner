@@ -1,6 +1,0 @@
-name = "tabdeal-market-scanner"
-main = "src/index.js"
-compatibility_date = "2026-12-26"
-
-[triggers]
-crons = ["*/5 * * * *"]
