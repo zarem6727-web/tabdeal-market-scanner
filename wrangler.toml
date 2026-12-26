@@ -1,0 +1,13 @@
+name = "tabdeal-market-scanner"
+main = "src/index.js"
+compatibility_date = "2026-12-26"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[kv_namespaces]]
+binding = "SCANNER_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[vars]
+SCAN_SYMBOLS = "BTCUSDT,ETHUSDT"
