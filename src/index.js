@@ -5,17 +5,48 @@ export default {
     const url = new URL(request.url);
 
     try {
+      // تست ارتباط با API تبدیل
       if (url.pathname === "/ping") {
         const response = await fetch(`${API}/ping`);
+        const result = await response.text();
 
         return Response.json({
           ok: response.ok,
           status: response.status,
-          result: await response.text(),
+          result,
           time: new Date().toISOString()
         });
       }
 
+      // تست دریافت 5 معامله آخر BTC
+      if (url.pathname === "/trade-test") {
+        const tradeUrl =
+          `${API}/trades?symbol=BTCUSDT&limit=5`;
+
+        const response = await fetch(tradeUrl);
+        const body = await response.text();
+
+        let result;
+
+        try {
+          result = JSON.parse(body);
+        } catch {
+          result = body.slice(0, 5000);
+        }
+
+        return Response.json({
+          ok: response.ok,
+          status: response.status,
+          symbol: "BTCUSDT",
+          requestedUrl: tradeUrl,
+          result,
+          time: new Date().toISOString()
+        }, {
+          status: 200
+        });
+      }
+
+      // دریافت فهرست بازارها با صفحه‌بندی
       if (url.pathname === "/markets") {
         const page = Math.max(
           1,
@@ -24,7 +55,10 @@ export default {
 
         const limit = Math.min(
           50,
-          Math.max(1, Number(url.searchParams.get("limit")) || 20)
+          Math.max(
+            1,
+            Number(url.searchParams.get("limit")) || 20
+          )
         );
 
         const response = await fetch(`${API}/exchangeInfo`);
@@ -46,7 +80,10 @@ export default {
           : [];
 
         const usdtMarkets = markets.filter(item => {
-          const symbol = String(item.symbol || "").toUpperCase();
+          const symbol = String(
+            item.symbol || ""
+          ).toUpperCase();
+
           const quote = String(
             item.quoteAsset || item.quoteCurrency || ""
           ).toUpperCase();
@@ -65,7 +102,8 @@ export default {
           .map(item => ({
             symbol: item.symbol || "",
             baseAsset: item.baseAsset || "",
-            quoteAsset: item.quoteAsset || item.quoteCurrency || "",
+            quoteAsset:
+              item.quoteAsset || item.quoteCurrency || "",
             status: item.status || ""
           }));
 
@@ -82,10 +120,15 @@ export default {
         });
       }
 
+      // صفحه اصلی
       return Response.json({
         name: "Tabdeal Market Scanner",
         status: "running",
-        endpoints: ["/ping", "/markets?page=1&limit=20"]
+        endpoints: [
+          "/ping",
+          "/trade-test",
+          "/markets?page=1&limit=20"
+        ]
       });
 
     } catch (error) {
@@ -93,7 +136,9 @@ export default {
         ok: false,
         error: error.message,
         time: new Date().toISOString()
-      }, { status: 502 });
+      }, {
+        status: 502
+      });
     }
   }
 };
