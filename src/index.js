@@ -1,15 +1,3 @@
-import { onRequest as tsetmcQuote } from './api/tsetmc-quote.js';
-import { onRequest as xautQuote } from './api/xaut-quote.js';
-import { onRequest as cryptoQuote } from './api/crypto-quote.js';
-import { onRequest as tabdealSpotMarkets } from './api/tabdeal-spot-markets.js';
-import { onRequest as tabdealSpotQuote } from './api/tabdeal-spot-quote.js';
-import { onRequest as tabdealFuturesMarkets } from './api/tabdeal-futures-markets.js';
-import { onRequest as tabdealFuturesQuote } from './api/tabdeal-futures-quote.js';
-const EXISTING_API_ROUTES = new Map([
- ['/api/tsetmc-quote',tsetmcQuote],['/api/xaut-quote',xautQuote],['/api/crypto-quote',cryptoQuote],
- ['/api/tabdeal-spot-markets',tabdealSpotMarkets],['/api/tabdeal-spot-quote',tabdealSpotQuote],
- ['/api/tabdeal-futures-markets',tabdealFuturesMarkets],['/api/tabdeal-futures-quote',tabdealFuturesQuote]
-]);
 const KUCOIN='https://api.kucoin.com';
 const BYBIT='https://api.bybit.com';
 const JSON_HEADERS={"content-type":"application/json; charset=utf-8","cache-control":"no-store","access-control-allow-origin":"*","access-control-allow-methods":"GET, POST, OPTIONS","access-control-allow-headers":"content-type"};
@@ -93,7 +81,7 @@ async function orderBook(symbol,preferred='Bybit',strict=false){
    const bid=bids[0].p,ask=asks[0].p,mid=(bid+ask)/2,spreadPct=mid>0?(ask-bid)/mid*100:null;
    const bn=bids.reduce((s,x)=>s+x.p*x.q,0),an=asks.reduce((s,x)=>s+x.p*x.q,0),imbalance=bn+an>0?(bn-an)/(bn+an):0;
    return {exchange:ex,requestedExchange:first,fallbackUsed:ex!==first,bid,ask,mid,spreadPct:Number(spreadPct.toFixed(5)),imbalance:Number(imbalance.toFixed(5)),bidNotional:Number(bn.toFixed(4)),askNotional:Number(an.toFixed(4)),levels:{bids:bids.length,asks:asks.length}};
-  }catch(e){if(strict||ex===second)throw e;}
+  }catch(e){if(strict||ex===exchanges[exchanges.length-1])throw e;}
  }
  throw new Error('دفتر سفارش در دسترس نیست');
 }
@@ -302,8 +290,7 @@ export default {async fetch(request,env,ctx){
  const url=new URL(request.url),path=url.pathname.replace(/\/+$/,'')||'/';
  try{
   if(request.method==='OPTIONS')return new Response(null,{status:204,headers:JSON_HEADERS});
-  const handler=EXISTING_API_ROUTES.get(path);
-  if(handler){if(!['GET','HEAD'].includes(request.method))return out({ok:false,message:'فقط GET مجاز است.'},405);return await handler({request,env,params:{},data:{}});}
+
   const pushed=await pushRoute(request,env,path);if(pushed)return pushed;
   if(request.method!=='GET')return out({ok:false,error:'GET only'},405);
   if(path==='/ping')return out({ok:true,time:new Date().toISOString(),version:'stage16-dual-exchange-orderbook'});
