@@ -1,3 +1,15 @@
+import { onRequest as tsetmcQuote } from './api/tsetmc-quote.js';
+import { onRequest as xautQuote } from './api/xaut-quote.js';
+import { onRequest as cryptoQuote } from './api/crypto-quote.js';
+import { onRequest as tabdealSpotMarkets } from './api/tabdeal-spot-markets.js';
+import { onRequest as tabdealSpotQuote } from './api/tabdeal-spot-quote.js';
+import { onRequest as tabdealFuturesMarkets } from './api/tabdeal-futures-markets.js';
+import { onRequest as tabdealFuturesQuote } from './api/tabdeal-futures-quote.js';
+const EXISTING_API_ROUTES = new Map([
+ ['/api/tsetmc-quote',tsetmcQuote],['/api/xaut-quote',xautQuote],['/api/crypto-quote',cryptoQuote],
+ ['/api/tabdeal-spot-markets',tabdealSpotMarkets],['/api/tabdeal-spot-quote',tabdealSpotQuote],
+ ['/api/tabdeal-futures-markets',tabdealFuturesMarkets],['/api/tabdeal-futures-quote',tabdealFuturesQuote]
+]);
 const KUCOIN='https://api.kucoin.com';
 const BYBIT='https://api.bybit.com';
 const JSON_HEADERS={"content-type":"application/json; charset=utf-8","cache-control":"no-store","access-control-allow-origin":"*","access-control-allow-methods":"GET, POST, OPTIONS","access-control-allow-headers":"content-type"};
@@ -61,10 +73,11 @@ async function tickerSnapshots(){
  if(!map.size)throw new Error('دریافت تیکر از هر دو صرافی ناموفق بود: '+JSON.stringify(health.errors));
  return {prices:[...map.values()],health};
 }
-async function orderBook(symbol,preferred='Bybit'){
+async function orderBook(symbol,preferred='Bybit',strict=false){
  const c=canonical(cleanSymbol(symbol)),bybitSymbol=c.replace('-','');
  const first=preferred==='KuCoin'?'KuCoin':'Bybit',second=first==='Bybit'?'KuCoin':'Bybit';
- for(const ex of [first,second]){
+ const exchanges=strict?[first]:[first,second];
+ for(const ex of exchanges){
   try{
    let bids=[],asks=[];
    if(ex==='Bybit'){
@@ -79,8 +92,8 @@ async function orderBook(symbol,preferred='Bybit'){
    if(!bids.length||!asks.length)throw new Error('دفتر سفارش خالی است');
    const bid=bids[0].p,ask=asks[0].p,mid=(bid+ask)/2,spreadPct=mid>0?(ask-bid)/mid*100:null;
    const bn=bids.reduce((s,x)=>s+x.p*x.q,0),an=asks.reduce((s,x)=>s+x.p*x.q,0),imbalance=bn+an>0?(bn-an)/(bn+an):0;
-   return {exchange:ex,bid,ask,mid,spreadPct:Number(spreadPct.toFixed(5)),imbalance:Number(imbalance.toFixed(5)),bidNotional:Number(bn.toFixed(4)),askNotional:Number(an.toFixed(4)),levels:{bids:bids.length,asks:asks.length}};
-  }catch(e){if(ex===second)throw e;}
+   return {exchange:ex,requestedExchange:first,fallbackUsed:ex!==first,bid,ask,mid,spreadPct:Number(spreadPct.toFixed(5)),imbalance:Number(imbalance.toFixed(5)),bidNotional:Number(bn.toFixed(4)),askNotional:Number(an.toFixed(4)),levels:{bids:bids.length,asks:asks.length}};
+  }catch(e){if(strict||ex===second)throw e;}
  }
  throw new Error('دفتر سفارش در دسترس نیست');
 }
@@ -289,6 +302,8 @@ export default {async fetch(request,env,ctx){
  const url=new URL(request.url),path=url.pathname.replace(/\/+$/,'')||'/';
  try{
   if(request.method==='OPTIONS')return new Response(null,{status:204,headers:JSON_HEADERS});
+  const handler=EXISTING_API_ROUTES.get(path);
+  if(handler){if(!['GET','HEAD'].includes(request.method))return out({ok:false,message:'فقط GET مجاز است.'},405);return await handler({request,env,params:{},data:{}});}
   const pushed=await pushRoute(request,env,path);if(pushed)return pushed;
   if(request.method!=='GET')return out({ok:false,error:'GET only'},405);
   if(path==='/ping')return out({ok:true,time:new Date().toISOString(),version:'stage16-dual-exchange-orderbook'});
@@ -296,7 +311,11 @@ export default {async fetch(request,env,ctx){
   if(path==='/exchange-health'){const d=await tickerSnapshots();return out({ok:true,exchanges:d.health,priceSymbols:d.prices.length});}
   if(path==='/depth-analysis'){
    const symbol=url.searchParams.get('symbol');if(!symbol)return out({ok:false,error:'symbol is required'},400);
-   const book=await orderBook(symbol);return out({ok:true,symbol:canonical(symbol),book});
+   const rawExchange=String(url.searchParams.get('exchange')||'').trim().toLowerCase();
+   if(rawExchange&&!['bybit','kucoin'].includes(rawExchange))return out({ok:false,error:'exchange must be bybit or kucoin',received:rawExchange},400);
+   const requestedExchange=rawExchange==='kucoin'?'KuCoin':'Bybit';
+   const book=await orderBook(symbol,requestedExchange,Boolean(rawExchange));
+   return out({ok:true,symbol:canonical(symbol),book});
   }
   if(path==='/scan'||path==='/scan-now')return out(await scan(env));
   if(path==='/latest-scan'){if(!env.SCANNER_KV)return out({ok:false,error:'SCANNER_KV missing'},503);const v=await env.SCANNER_KV.get('scan:latest','json');if(!v)return out({ok:false,error:'No scan saved yet'},404);return out(v);}
