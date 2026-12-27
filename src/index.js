@@ -72,7 +72,7 @@ async function orderBook(symbol,preferred='Bybit',strict=false){
     const d=await bybit(`/v5/market/orderbook?category=spot&symbol=${encodeURIComponent(bybitSymbol)}&limit=50`);
     bids=d?.b||[];asks=d?.a||[];
    }else{
-    const d=await kucoin(`/api/v3/market/orderbook/level2_20?symbol=${encodeURIComponent(c)}`);
+    const d=await kucoin(`/api/v1/market/orderbook/level2_20?symbol=${encodeURIComponent(c)}`);
     bids=d?.bids||[];asks=d?.asks||[];
    }
    const norm=a=>a.slice(0,10).map(v=>({p:Number(v[0]),q:Number(v[1])})).filter(v=>v.p>0&&v.q>0);
