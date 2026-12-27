@@ -1,12 +1,14 @@
 const KUCOIN='https://api.kucoin.com';
 const BYBIT='https://api.bybit.com';
+const TABDEAL='https://api1.tabdeal.org';
 const JSON_HEADERS={"content-type":"application/json; charset=utf-8","cache-control":"no-store","access-control-allow-origin":"*","access-control-allow-methods":"GET, POST, OPTIONS","access-control-allow-headers":"content-type"};
 const STATE_KEY='scanner:state:stage17', HISTORY_KEY='scanner:price-history:v4', MARKETS_KEY='scanner:multi-usdt-markets:v1';
 const SIGNALS_KEY='paper:signals:v1', EXPERIMENT_START_KEY='paper:experiment-start:stage16';
 const BASELINES_KEY='scanner:first-price-baselines:v2', COHORT_STREAK_KEY='scanner:cohort-streaks:v3', CANDIDATE_STATE_KEY='scanner:candidate-state:v2';
 const BASELINE_TTL_MS=7*86400000, ENTRY_STOP_PCT=-2, SIGNAL_HISTORY_LIMIT=2000, DEPTH_BUDGET=25;
+const VOLUME_CHECK_BUDGET=120, VOLUME_5M_SURGE=1.8, VOLUME_15M_SURGE=1.5;
 const EXPERIMENT={targetsPct:[3,5,10],drawdownsPct:[2,3],horizonsHours:[1,3,6,12]};
-let marketMemory=null,marketMemoryAt=0;
+let marketMemory=null,marketMemoryAt=0,marketMemoryMeta=null;
 const STABLE=new Set(['USDT','USDC','BUSD','FDUSD','TUSD','DAI','USDE','USDP','PYUSD','USDD','EURC','XAUT','PAXG']);
 function out(data,status=200){return new Response(JSON.stringify(data,null,2),{status,headers:JSON_HEADERS});}
 function cleanSymbol(v){const s=String(v||'').trim().toUpperCase();if(!/^[A-Z0-9_-]{3,30}$/.test(s))throw new Error('Invalid symbol');return s;}
@@ -24,20 +26,55 @@ async function getJson(url,exchange,timeout=12000){
 }
 async function bybit(path){const d=await getJson(BYBIT+path,'Bybit');if(d.retCode!==0)throw new Error(`Bybit ${d.retCode}: ${d.retMsg||'API error'}`);return d.result;}
 async function kucoin(path){const d=await getJson(KUCOIN+path,'KuCoin');if(d.code!=='200000')throw new Error(`KuCoin ${d.code||'API error'}: ${d.msg||''}`);return d.data;}
+function tabdealRows(payload){
+ const root=payload?.data??payload?.result??payload;
+ if(Array.isArray(root))return root;
+ for(const k of ['symbols','markets','data','list'])if(Array.isArray(root?.[k]))return root[k];
+ return [];
+}
+function tabdealBaseAsset(row){
+ const base=String(row?.baseAsset??row?.baseCurrency??row?.base??'').trim().toUpperCase();
+ if(base&&/^[A-Z0-9]{2,20}$/.test(base))return base;
+ const raw=String(row?.symbol??row?.tabdealSymbol??'').trim().toUpperCase();
+ if(raw.includes('_'))return raw.split('_')[0].replace(/[^A-Z0-9]/g,'');
+ const quotes=['USDT','USDC','IRT','BTC','ETH','BNB','TRX','TON','DAI'];
+ for(const q of quotes)if(raw.endsWith(q)&&raw.length>q.length)return raw.slice(0,-q.length).replace(/[^A-Z0-9]/g,'');
+ return '';
+}
+function tabdealRowActive(row){
+ const status=String(row?.status??row?.state??'').toUpperCase();
+ if(['HALT','BREAK','END_OF_DAY','CLOSE','CLOSED','DISABLED','INACTIVE','DELISTED'].includes(status))return false;
+ if(row?.enableTrading===false||row?.isSpotTradingAllowed===false||row?.active===false) return false;
+ return true;
+}
+async function tabdealAssets(){
+ const payload=await getJson(`${TABDEAL}/r/api/v1/exchangeInfo`,'Tabdeal',15000);
+ const rows=tabdealRows(payload);
+ if(!rows.length)throw new Error('پاسخ فهرست بازارهای تبدیل خالی یا با ساختار ناشناخته است.');
+ const assets=new Set();
+ for(const row of rows){if(!row||typeof row!=='object'||!tabdealRowActive(row))continue;const asset=tabdealBaseAsset(row);if(asset&&!STABLE.has(asset))assets.add(asset);}
+ if(assets.size<50)throw new Error(`فهرست تبدیل ناقص به نظر می‌رسد؛ فقط ${assets.size} دارایی معتبر شناسایی شد. برای جلوگیری از اسکن اشتباه، فیلتر اعمال نشد.`);
+ return {assets,rawMarkets:rows.length};
+}
 async function markets(env,force=false){
- // Stage18: market metadata is cached in isolate memory; do not spend a KV write
- // just to refresh this auxiliary list. KV reads remain optional for old deployments.
+ // Stage19: only assets listed on Tabdeal are eligible; intersect them with active
+ // USDT spot markets on Bybit and KuCoin. No extra KV writes are used for caching.
  if(!force&&Array.isArray(marketMemory)&&marketMemory.length&&Date.now()-marketMemoryAt<3600000)return marketMemory;
- if(!force){const cached=await env.SCANNER_KV.get(MARKETS_KEY,'json').catch(()=>null);if(Array.isArray(cached)&&cached.length){marketMemory=cached;marketMemoryAt=Date.now();return cached;}}
  const jobs=await Promise.allSettled([
   bybit('/v5/market/instruments-info?category=spot&limit=1000'),
-  kucoin('/api/v2/symbols')
+  kucoin('/api/v2/symbols'),
+  tabdealAssets()
  ]);
- const found=new Set();
- if(jobs[0].status==='fulfilled')for(const x of (jobs[0].value?.list||[]))if(x.status==='Trading'&&x.quoteCoin==='USDT'&&isAllowedUsdtPair(x.symbol))found.add(canonical(x.symbol));
- if(jobs[1].status==='fulfilled')for(const x of (jobs[1].value||[]))if(x.quoteCurrency==='USDT'&&x.enableTrading===true&&isAllowedUsdtPair(x.symbol))found.add(canonical(x.symbol));
- if(!found.size)throw new Error('دریافت فهرست بازارهای فعال USDT از هر دو صرافی ناموفق بود.');
- const list=[...found].sort();marketMemory=list;marketMemoryAt=Date.now();return list;
+ if(jobs[2].status!=='fulfilled')throw new Error(`فهرست بازارهای تبدیل دریافت نشد؛ برای جلوگیری از برگشت به فهرست ۸۵۴تایی، اسکن متوقف شد. جزئیات: ${jobs[2].reason?.message||jobs[2].reason}`);
+ const tabdeal=jobs[2].value,exchangeFound=new Set();
+ if(jobs[0].status==='fulfilled')for(const x of (jobs[0].value?.list||[]))if(x.status==='Trading'&&x.quoteCoin==='USDT'&&isAllowedUsdtPair(x.symbol))exchangeFound.add(canonical(x.symbol));
+ if(jobs[1].status==='fulfilled')for(const x of (jobs[1].value||[]))if(x.quoteCurrency==='USDT'&&x.enableTrading===true&&isAllowedUsdtPair(x.symbol))exchangeFound.add(canonical(x.symbol));
+ if(!exchangeFound.size)throw new Error('دریافت فهرست بازارهای فعال USDT از Bybit و KuCoin ناموفق بود.');
+ const list=[...exchangeFound].filter(symbol=>tabdeal.assets.has(assetOf(symbol))).sort();
+ if(!list.length)throw new Error('اشتراک فهرست تبدیل با بازارهای USDT صرافی‌ها خالی شد؛ اسکن متوقف شد تا فهرست اشتباه استفاده نشود.');
+ marketMemory=list;marketMemoryAt=Date.now();
+ marketMemoryMeta={tabdealMarkets:tabdeal.rawMarkets,tabdealAssets:tabdeal.assets.size,exchangeUsdtMarkets:exchangeFound.size,eligibleMarkets:list.length,selectionBasis:'دارایی‌های دارای بازار فعال در تبدیل، سپس اشتراک با بازارهای فعال Spot USDT در Bybit و KuCoin.'};
+ return list;
 }
 async function tickerSnapshots(){
  const settled=await Promise.allSettled([
@@ -64,6 +101,35 @@ async function tickerSnapshots(){
  }else health.errors.kucoin=String(settled[1].reason?.message||settled[1].reason);
  if(!map.size)throw new Error('دریافت تیکر از هر دو صرافی ناموفق بود: '+JSON.stringify(health.errors));
  return {prices:[...map.values()],health};
+}
+async function volumeSnapshot(symbol,preferred='Bybit'){
+ const c=canonical(cleanSymbol(symbol)),bybitSymbol=c.replace('-','');
+ const tryBybit=async()=>{
+  const d=await bybit(`/v5/market/kline?category=spot&symbol=${encodeURIComponent(bybitSymbol)}&interval=5&limit=16`);
+  const raw=(d?.list||[]).map(r=>({t:Number(r[0]),quote:Number(r[6]),base:Number(r[5])})).filter(x=>x.t>0&&x.quote>0).sort((a,b)=>a.t-b.t);
+  const rows=raw.filter(x=>x.t<Math.floor(Date.now()/300000)*300000);
+  if(rows.length<12)throw new Error('کندل‌های بسته‌شده کافی Bybit دریافت نشد');
+  const current=rows[rows.length-1],prev=rows.slice(-7,-1),avg=prev.reduce((a,x)=>a+x.quote,0)/prev.length;
+  const last3=rows.slice(-3),prev9=rows.slice(-12,-3);
+  const v5=avg>0?current.quote/avg:null;
+  const v15prev=prev9.length?prev9.reduce((a,x)=>a+x.quote,0)/3:null;
+  const v15= v15prev>0 ? last3.reduce((a,x)=>a+x.quote,0)/v15prev : null;
+  return {exchange:'Bybit',volume5mQuote:current.quote,average5mQuote:avg,volume5mRatio:v5,volume15mRatio:v15,volumeSurge:(v5!==null&&v5>=VOLUME_5M_SURGE)||(v15!==null&&v15>=VOLUME_15M_SURGE),candleCount:rows.length};
+ };
+ const tryKucoin=async()=>{
+  const d=await kucoin(`/api/v1/market/candles?type=5min&symbol=${encodeURIComponent(c)}`);
+  const raw=(d||[]).map(r=>({t:Number(r[0])*1000,quote:Number(r[6]),base:Number(r[5])})).filter(x=>x.t>0&&x.quote>0).sort((a,b)=>a.t-b.t);
+  const rows=raw.filter(x=>x.t<Math.floor(Date.now()/300000)*300000).slice(-12);
+  if(rows.length<12)throw new Error('کندل‌های بسته‌شده کافی KuCoin دریافت نشد');
+  const current=rows[rows.length-1],prev=rows.slice(-7,-1),avg=prev.reduce((a,x)=>a+x.quote,0)/prev.length;
+  const last3=rows.slice(-3),prev9=rows.slice(-12,-3);
+  const v5=avg>0?current.quote/avg:null;
+  const v15prev=prev9.length?prev9.reduce((a,x)=>a+x.quote,0)/3:null;
+  const v15=v15prev>0?last3.reduce((a,x)=>a+x.quote,0)/v15prev:null;
+  return {exchange:'KuCoin',volume5mQuote:current.quote,average5mQuote:avg,volume5mRatio:v5,volume15mRatio:v15,volumeSurge:(v5!==null&&v5>=VOLUME_5M_SURGE)||(v15!==null&&v15>=VOLUME_15M_SURGE),candleCount:rows.length};
+ };
+ const first=preferred==='KuCoin'?tryKucoin:tryBybit,second=preferred==='KuCoin'?tryBybit:tryKucoin;
+ try{return await first();}catch(e){try{return await second();}catch(e2){return {error:`${e.message||e}; fallback: ${e2.message||e2}`};}}
 }
 async function orderBook(symbol,preferred='Bybit',strict=false){
  const c=canonical(cleanSymbol(symbol)),bybitSymbol=c.replace('-','');
@@ -211,7 +277,7 @@ async function scan(env){
  const started=Date.now(),now=started;
  const [all,tickerResult]=await Promise.all([markets(env),tickerSnapshots()]);
  const eligible=new Set(all),prices=tickerResult.prices.filter(x=>eligible.has(x.symbol));
- // Stage17: one consolidated KV document holds all scanner state.
+ // Stage19: one consolidated KV document holds all scanner state.
  // Migrate legacy keys on first run, then stop writing separate keys.
  const stored=await env.SCANNER_KV.get(STATE_KEY,'json').catch(()=>null);
  let legacy={};
@@ -230,25 +296,35 @@ async function scan(env){
  const pointMap={};for(const x of prices)pointMap[x.symbol]={p:x.price,exchange:x.exchange,bid:x.bid,ask:x.ask};
  history.push({t:now,prices:pointMap});
  const kept=history.filter(x=>x.t>=now-4*3600000).slice(-60);
+ const previousPoint=kept.filter(x=>x.t<now).slice(-1)[0]||null;
+ const positivePrices=previousPoint?prices.filter(x=>Number(previousPoint.prices?.[x.symbol]?.p)>0&&x.price>Number(previousPoint.prices[x.symbol].p)):[];
+ const volumeTargets=[...positivePrices].sort((a,b)=>(b.turnover24h||0)-(a.turnover24h||0)).slice(0,VOLUME_CHECK_BUDGET);
+ const volumeBySymbol={};let volumeCursor=0;
+ const volumeWorkers=Array.from({length:Math.min(8,volumeTargets.length)},async()=>{while(volumeCursor<volumeTargets.length){const x=volumeTargets[volumeCursor++];volumeBySymbol[x.symbol]=await volumeSnapshot(x.symbol,x.exchange);}});
+ await Promise.all(volumeWorkers);
  const baselines=stored?.baselines||legacy.baselines||{};
  for(const x of prices){let base=baselines[x.symbol];if(!base||!(Number(base.p)>0)||now-Number(base.t||0)>BASELINE_TTL_MS)baselines[x.symbol]={p:x.price,t:now};}
  const prior=stored?.candidates||legacy.candidates||{};
  const streaks=stored?.streaks||legacy.streaks||{};
  const nextCandidates={...prior},nextStreaks={...streaks},ranked=[];
- for(const x of prices){
+ for(const x of positivePrices){
+  const volume=volumeBySymbol[x.symbol];
+  if(!volume||volume.error)continue;
   const base=baselines[x.symbol],growth=pct(x.price,Number(base?.p));
   const aliases=[x.symbol,x.symbol.replace('-',''),x.symbol.replace('-','_')];
   const h=kept.filter(z=>z.t<now&&aliases.some(k=>z.prices?.[k])).map(z=>{const k=aliases.find(a=>z.prices?.[a]);return {t:z.t,p:Number(z.prices[k].p)};});
   const scored=scoreOne(x,h,now);
-  if(!scored.historyReady)continue;
+  scored.volume=volume;scored.positiveSincePreviousScanPct=Number(pct(x.price,Number(previousPoint.prices[x.symbol].p)).toFixed(5));
+  scored.positiveAtScan=true;
+  if(!scored.historyReady||(!volume.volumeSurge&&!scored.momentum))continue;
   const prev=prior[x.symbol]||{},fresh=now-Number(prev.lastSeen||0)<=10*60000;
   const streak=scored.momentum?(fresh?Number(streaks[x.symbol]||0)+1:1):0;nextStreaks[x.symbol]=streak;
   const tooExtended=(scored.changes.m15!==null&&scored.changes.m15>1.8)||(scored.changes.h1!==null&&scored.changes.h1>4);
   const phase=tooExtended?'LATE':scored.accelerationPctPer5m>=.04?'ACCELERATION':scored.momentum?'EARLY':'WARMING';
   const quality=Number((scored.score+Math.max(0,Math.min(.7,(growth||0)*.08))-(tooExtended?1:0)).toFixed(3));
-  const watch=scored.momentum&&!tooExtended;
+  const watch=(scored.momentum||volume.volumeSurge)&&!tooExtended;
   if(!watch&&(growth??0)<5)continue;
-  nextCandidates[x.symbol]={symbol:x.symbol,exchange:x.exchange,firstSeenAt:base?.t||now,firstSeenPrice:base?.p||x.price,state:watch?'ACCELERATING':phase,lastSeen:now,lastPrice:x.price,sinceFirstSeenPct:Number((growth||0).toFixed(4)),phase,score:quality,priority:quality+(watch?1:0),streak,signal:watch?'WATCH':'NO_ENTRY',historyReady:true};
+  nextCandidates[x.symbol]={symbol:x.symbol,exchange:x.exchange,firstSeenAt:base?.t||now,firstSeenPrice:base?.p||x.price,state:watch?'ACCELERATING':phase,lastSeen:now,lastPrice:x.price,sinceFirstSeenPct:Number((growth||0).toFixed(4)),phase,score:quality,priority:quality+(watch?1:0),streak,signal:watch?'WATCH':'NO_ENTRY',historyReady:true,positiveAtScan:true,positiveSincePreviousScanPct:scored.positiveSincePreviousScanPct,volume5mRatio:volume.volume5mRatio,volume15mRatio:volume.volume15mRatio,volumeSurge:volume.volumeSurge};
   ranked.push({...scored,baselinePrice:base?.p??null,baselineAt:base?.t??null,raceGrowthPct:growth===null?null:Number(growth.toFixed(4)),phase,cohortCandidate:watch,cohortStreak:streak,qualityScore:quality,signal:watch?'WATCH':'NO_ENTRY',entryAsk:null,lastBid:null,book:null});
  }
  ranked.sort((a,b)=>b.qualityScore-a.qualityScore);
@@ -260,7 +336,7 @@ async function scan(env){
  for(const x of ranked){
   const b=books[x.symbol];
   if(b&&!b.error){x.book=b;x.entryAsk=b.ask;x.lastBid=b.bid;x.spreadPct=b.spreadPct;x.imbalance=b.imbalance;
-   const entryReady=x.signal==='WATCH'&&x.contextReady&&x.cohortStreak>=2&&x.changes.m5>=.055&&x.changes.m15>=.12&&x.accelerationPctPer5m>=.025&&
+   const entryReady=x.signal==='WATCH'&&x.volume?.volumeSurge&&x.momentum&&x.contextReady&&x.cohortStreak>=2&&x.changes.m5>=.055&&x.changes.m15>=.12&&x.accelerationPctPer5m>=.025&&
     x.spreadPct<=.20&&x.imbalance>=.10&&x.trendOK&&!((x.changes.m15??0)>1.8)&&!((x.changes.h1??0)>4)&&x.score>=.75;
    x.signal=entryReady?'ENTRY':'WATCH';
    x.entryReason=entryReady?'شتاب مثبت در دو اسکن متوالی + تأیید دفتر سفارش + اسپرد مناسب':'';
@@ -288,13 +364,13 @@ async function scan(env){
  }
  const trimmed=signals.slice(-SIGNAL_HISTORY_LIMIT);
  const pushResult=await dispatchEntryPushes(env,trimmed).catch(e=>({sent:0,error:e.message}));
- const result={ok:true,version:'stage18-kv-safe',startedAt:new Date(started).toISOString(),completedAt:new Date().toISOString(),durationMs:Date.now()-started,
+ const result={ok:true,version:'stage20-positive-volume-filter',startedAt:new Date(started).toISOString(),completedAt:new Date().toISOString(),durationMs:Date.now()-started,
   exchanges:tickerResult.health,
-  universe:{activeUsdtMarkets:all.length,eligibleUsdtMarkets:all.length,priceChecksThisRun:prices.length,priceSuccess:prices.length,priceFailed:Math.max(0,all.length-prices.length),depthBudget:DEPTH_BUDGET,depthChecked:Object.keys(books).length,depthSuccess:Object.values(books).filter(x=>!x.error).length,depthFailed:Object.values(books).filter(x=>x.error).length,selectionBasis:'اجتماع بازارهای فعال Spot USDT در Bybit و KuCoin؛ اولویت قیمت با نقدشوندگی بیشتر.'},
-  sampling:{interval:'5 minutes cron',historyPoints:kept.length,historyWindowHours:4,priceSource:'تیکر لحظه‌ای Bybit/KuCoin؛ دفتر سفارش برای نامزدهای برتر',timeframes:['5m','15m','1h'],baselineRule:'اولین قیمت معتبر مشاهده‌شده برای هر نماد؛ خط پایه حداکثر ۷ روز ثابت می‌ماند؛ شرط رشد ۵٪ مانع شکار زودهنگام نیست.'},
-  model:{name:'Stage16 Dual-Exchange Early Hunt',principle:'شناسایی شتاب پیش از جهش؛ تأیید نهایی با دفتر سفارش واقعی و اسپرد.',entryRules:{minM5Pct:.055,minM15Pct:.12,minAccelerationPct:.025,confirmationScans:2,minBookImbalance:.10,maxSpreadPct:.20,maxM15Pct:1.8,maxH1Pct:4,stopPct:ENTRY_STOP_PCT},stages:{WARMING:'تاریخچه کافی نیست',EARLY:'نشانه‌های اولیه حرکت',ACCELERATION:'شتاب در حال تقویت',LATE:'حرکت بیش از حد کشیده شده'}},
+  universe:{exchangeUsdtMarkets:marketMemoryMeta?.exchangeUsdtMarkets??all.length,tabdealMarkets:marketMemoryMeta?.tabdealMarkets??null,tabdealAssets:marketMemoryMeta?.tabdealAssets??null,activeUsdtMarkets:all.length,eligibleUsdtMarkets:all.length,priceChecksThisRun:prices.length,priceSuccess:prices.length,priceFailed:Math.max(0,all.length-prices.length),depthBudget:DEPTH_BUDGET,depthChecked:Object.keys(books).length,depthSuccess:Object.values(books).filter(x=>!x.error).length,depthFailed:Object.values(books).filter(x=>x.error).length,positiveAtScan:positivePrices.length,volumeChecks:Object.keys(volumeBySymbol).length,volumeSurges:Object.values(volumeBySymbol).filter(x=>x?.volumeSurge).length,volumeCheckBudget:VOLUME_CHECK_BUDGET,selectionBasis:marketMemoryMeta?.selectionBasis||'فقط دارایی‌های فهرست‌شده در تبدیل که بازار فعال Spot USDT در Bybit یا KuCoin دارند.'},
+  sampling:{interval:'5 minutes cron',historyPoints:kept.length,historyWindowHours:4,priceSource:'تیکر لحظه‌ای Bybit/KuCoin؛ فقط قیمت بالاتر از اسکن قبلی وارد پایش می‌شود؛ کندل ۵ دقیقه برای حجم' ,timeframes:['5m','15m','1h'],baselineRule:'اولین قیمت معتبر مشاهده‌شده برای هر نماد؛ خط پایه حداکثر ۷ روز ثابت می‌ماند؛ شرط رشد ۵٪ مانع شکار زودهنگام نیست.'},
+  model:{name:'Stage20 Positive-Price + Volume-Surge Early Hunt',principle:'فقط نمادهای مثبت نسبت به اسکن قبلی؛ تأیید افزایش حجم ۵ و ۱۵ دقیقه‌ای؛ سپس شتاب و دفتر سفارش.',entryRules:{minM5Pct:.055,minM15Pct:.12,minAccelerationPct:.025,confirmationScans:2,minBookImbalance:.10,maxSpreadPct:.20,maxM15Pct:1.8,maxH1Pct:4,stopPct:ENTRY_STOP_PCT},stages:{WARMING:'تاریخچه کافی نیست',EARLY:'نشانه‌های اولیه حرکت',ACCELERATION:'شتاب در حال تقویت',LATE:'حرکت بیش از حد کشیده شده'}},
   experiment:{...EXPERIMENT,startedAt:new Date(experimentStart).toISOString(),acceptingNewSignals:true},paperPerformance:summarizePerformance(trimmed),push:pushResult,entrySignals,top5:ranked.slice(0,5),earlyWatch,candidateBoard:Object.values(nextCandidates).filter(x=>now-Number(x.lastSeen||0)<3600000&&['ENTRY','ACCELERATING','LATE'].includes(x.state)).sort((a,b)=>b.priority-a.priority),ranked:ranked.slice(0,100),
-  notes:['بازارهای فعال Spot USDT در Bybit و KuCoin پایش می‌شوند.','سیگنال ورود فقط پس از دو اسکن متوالی و تأیید دفتر سفارش صادر می‌شود.','ورود فرضی با Ask و ارزش‌گذاری/خروج با Bid انجام می‌شود.','نمادهای XAUT، PAXG و استیبل‌کوین‌ها حذف هستند.','رشد ۵٪ شرط ورود به رقابت نیست؛ مدل تلاش می‌کند پیش از آن نامزدها را شناسایی کند.','هیچ سفارش واقعی ثبت نمی‌شود.']};
+  notes:['فقط نمادهایی وارد نامزدی می‌شوند که قیمت آخرین معامله‌شان از قیمت ثبت‌شده در اسکن قبلی بیشتر باشد.','برای حداکثر ۱۲۰ نماد مثبت با بیشترین گردش مالی ۲۴ ساعته، نسبت حجم کندل ۵ دقیقه و ۱۵ دقیقه بررسی می‌شود؛ سیگنال ورود به افزایش حجم نیاز دارد.','فقط دارایی‌های فهرست‌شده در بازارهای فعال تبدیل که در Bybit یا KuCoin بازار Spot USDT دارند پایش می‌شوند.','سیگنال ورود فقط پس از دو اسکن متوالی و تأیید دفتر سفارش صادر می‌شود.','ورود فرضی با Ask و ارزش‌گذاری/خروج با Bid انجام می‌شود.','نمادهای XAUT، PAXG و استیبل‌کوین‌ها حذف هستند.','رشد ۵٪ شرط ورود به رقابت نیست؛ مدل تلاش می‌کند پیش از آن نامزدها را شناسایی کند.','هیچ سفارش واقعی ثبت نمی‌شود.']};
  // Exactly one regular KV write per scan: history, baselines, candidates,
  // streaks, paper signals, experiment start and latest result are consolidated.
  const nextState={history:kept,baselines,candidates:nextCandidates,streaks:nextStreaks,
@@ -320,8 +396,9 @@ export default {async fetch(request,env,ctx){
 
   const pushed=await pushRoute(request,env,path);if(pushed)return pushed;
   if(request.method!=='GET')return out({ok:false,error:'GET only'},405);
-  if(path==='/ping')return out({ok:true,time:new Date().toISOString(),version:'stage18-kv-safe'});
-  if(path==='/markets'){const m=await markets(env);return out({ok:true,exchange:'Bybit + KuCoin',count:m.length,markets:m});}
+  if(path==='/ping')return out({ok:true,time:new Date().toISOString(),version:'stage20-positive-volume-filter'});
+  if(path==='/tabdeal-health'){const d=await tabdealAssets();return out({ok:true,tabdealMarkets:d.rawMarkets,tabdealAssets:d.assets.size,sampleAssets:[...d.assets].slice(0,30)});}
+  if(path==='/markets'){const m=await markets(env);return out({ok:true,version:'stage20-positive-volume-filter',source:marketMemoryMeta,count:m.length,markets:m});}
   if(path==='/exchange-health'){const d=await tickerSnapshots();return out({ok:true,exchanges:d.health,priceSymbols:d.prices.length});}
   if(path==='/depth-analysis'){
    const symbol=url.searchParams.get('symbol');if(!symbol)return out({ok:false,error:'symbol is required'},400);
